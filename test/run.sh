@@ -35,7 +35,7 @@ state() { boat info "$1" --json | field state; }
 wait_state() { local _; for _ in $(seq 120); do [ "$(state "$1")" = "$2" ] && return 0; sleep 3; done; return 1; }
 wait_up() { # ssh answers and the boat-keep service finished its boot restore
   local _; sleep 10
-  for _ in $(seq 60); do boat ssh "$1" 'systemctl is-active -q boat-keep' >/dev/null 2>&1 && return 0; sleep 3; done
+  for _ in $(seq 60); do boat ssh "$1" 'test -e /run/boat-keep.restored && systemctl is-active -q boat-keep' >/dev/null 2>&1 && return 0; sleep 3; done
   return 1
 }
 

@@ -5,6 +5,7 @@
 #   boat-keep fork <id> [--live] [-- <boat fork opts>]
 #                                             fork with the processes (--type large resizes); --live
 #                                             never stops the source, and waits up to a minute instead
+#                                             (the fork's memory is then older than its disk)
 #   boat-keep stop <id>                       checkpoint, then boat stop
 #   boat-keep resume <id>                     boat resume; a cold resume restores the processes
 #   boat-keep resize <id> <size>              stop, resume at small|default|large|xlarge, restore
@@ -35,22 +36,25 @@ state() { boat info "$1" --json | json_field state; }
 
 wait_stopped() {
   local _
-  for _ in $(seq 180); do [ "$(state "$1")" = stopped ] && return 0; sleep 1; done
+  # A stop uploads the checkpoint with the disk, so a multi-GB one takes minutes.
+  for _ in $(seq 600); do [ "$(state "$1")" = stopped ] && return 0; sleep 1; done
   die "$1 didn't stop"
 }
 
-# Until the boat-keep service has finished its boot restore, then print its status.
+# Until the boat-keep service has finished its boot restore, then print its status. The stop's
+# checkpoint left the processes paused; back on the same machine, they continue here.
 wait_kept() {
   local _
-  for _ in $(seq 120); do
-    # boat ssh prints its errors on stdout, and is-active fails while the boot restore runs.
-    if boat ssh "$1" 'systemctl is-active -q boat-keep' >/dev/null 2>&1; then
+  for _ in $(seq 900); do
+    # boat ssh prints its errors on stdout. The service writes this file when its restore is over.
+    if boat ssh "$1" 'test -e /run/boat-keep.restored && systemctl is-active -q boat-keep' >/dev/null 2>&1; then
+      agent "$1" thaw || log "couldn't let the paused processes on $1 continue: boat ssh $1 sudo boat-keep-agent thaw"
       agent "$1" status | sed "s/^/$1: /" >&2
       return 0
     fi
     sleep 1
   done
-  die "boat-keep didn't start on $1: boat ssh $1 journalctl -u boat-keep"
+  die "boat-keep didn't finish its restore on $1: boat ssh $1 journalctl -u boat-keep"
 }
 
 checkpoint() { agent "$1" checkpoint || die "checkpoint failed on $1"; }
@@ -88,9 +92,11 @@ case "$cmd" in
     ;;
   save)
     [ $# -eq 2 ] || die "usage: boat-keep save <id> <name>"
-    checkpoint "$1"
-    log "saving snapshot $2 (takes about 2 minutes)"
-    boat snapshot "$1" "$2" --json >/dev/null
+    # The processes stay paused until the snapshot is taken, so its disk matches their memory.
+    agent "$1" checkpoint hold || die "checkpoint failed on $1"
+    log "saving snapshot $2 (takes about 2 minutes; the kept processes are paused meanwhile)"
+    boat snapshot "$1" "$2" --json >/dev/null || { agent "$1" thaw || true; die "boat snapshot failed; the processes on $1 continue"; }
+    agent "$1" thaw || die "the processes on $1 are still paused: boat ssh $1 sudo boat-keep-agent thaw"
     log "saved: boat new --from $2 starts with these processes"
     ;;
   fork)
@@ -119,20 +125,21 @@ sys.exit(not any(s['status'] == 'completed' and s['createdAt'] > '$since' for s 
     else
       checkpoint "$id"
       # A fork comes from the latest snapshot; stopping takes one at once (boat snapshot takes ~2 min).
-      # The stop's own checkpoint (~/.boat/pre-stop) only adds what changed since the one above.
+      # The stop's own checkpoint (~/.boat/pre-stop) only adds what changed since the one above,
+      # and leaves the processes paused, so the fork's disk matches their memory.
       boat stop "$id" --json >/dev/null
       wait_stopped "$id"
       fork=$(boat fork "$id" "$@" --json | json_field id)
       boat resume "$id" --json >/dev/null || log "couldn't resume $id: run boat resume $id"
       [ -n "$fork" ] || die "boat fork failed"
+      wait_kept "$id"  # first: its processes are paused until this
       wait_kept "$fork"
-      wait_kept "$id"
     fi
     log "done in $((SECONDS - t0))s"
     echo "$fork"
     ;;
   *)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac

@@ -20,7 +20,7 @@ For anything bigger than a small fix, open a [feature request](https://github.co
 Keep each PR to one change. Before opening it, run the same checks CI runs:
 
 ```sh
-f="boat-keep install.sh agent/boat-keep-agent agent/install.sh agent/pre-stop test/run.sh"
+f="boat-keep install.sh agent/boat-keep-agent agent/install.sh agent/pre-stop agent/tmux-wrapper test/run.sh"
 bash -n $f && shellcheck -S warning $f
 ```
 

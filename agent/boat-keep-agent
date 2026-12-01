@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # boat-keep agent. Runs on the sandbox as root, from boat-keep.service.
 #
-#   restore      restore the last checkpoint unless its processes are running (at boot)
-#   checkpoint   checkpoint the kept process tree; it keeps running (and at shutdown)
-#   loop         checkpoint every $INTERVAL s, for stops nobody announces (power-cycle, auto-stop)
-#   status       what is kept, and how the last boot went
-#   wait-disk    wait until boat has moved the disk in on a fork or new sandbox
+#   restore            restore the last checkpoint unless its processes are running (at boot)
+#   checkpoint         checkpoint the kept process tree; it keeps running
+#   checkpoint stop    checkpoint, and leave the tree paused: boat is about to stop the sandbox
+#   checkpoint hold    the same, paused until `thaw` (for a saved snapshot, which takes minutes)
+#   thaw               let a paused tree continue
+#   shutdown           the checkpoint the service takes when it stops
+#   loop               restore, then checkpoint every $INTERVAL s, for stops nobody announces
+#   spawn              start the kept tmux server (the tmux wrapper calls this)
+#   status             what is kept, and how the last boot went
 #
 # Settings in /etc/boat-keep.conf: KEEP_USER (user), ROOT (the tree's root process name,
-# 'tmux: server'), INTERVAL (300), MAX_CHAIN (8).
+# 'tmux: server'), INTERVAL (300), MAX_CHAIN (8), STALE (restore), STOP_WAIT (120), PREFETCH (32).
 set -euo pipefail
 
 STATE=/var/lib/boat-keep
@@ -16,14 +20,27 @@ KEEP_USER=user
 ROOT='tmux: server'
 INTERVAL=300
 MAX_CHAIN=8  # incremental checkpoints before the next full one
+STALE=restore  # refuse: never restore a checkpoint the tree kept running after (see restore_tree)
+STOP_WAIT=120  # seconds a tree paused for a stop waits for that stop before it continues
+PREFETCH=32  # parallel readers of a checkpoint before a restore
 # shellcheck disable=SC1091
 [ -f /etc/boat-keep.conf ] && . /etc/boat-keep.conf
 UNIT_CGROUP=/sys/fs/cgroup/system.slice/boat-keep.service
+RESTORED=/run/boat-keep.restored  # this boot's restore has finished, whatever its result
 
-log() { printf 'boat-keep: %s\n' "$*" >&2; }
 mkdir -p "$STATE"
+# The history is on the disk, so it's still there on the next machine (the journal isn't).
+log() {
+  printf 'boat-keep: %s\n' "$*" >&2
+  printf '%s %s %s\n' "$(date -u +%FT%T)" "$(cut -c1-8 /proc/sys/kernel/random/boot_id)" "$*" >> "$STATE/history" || true
+}
+# set -e ends the script without a word; say where, so a failed shutdown checkpoint leaves a trace.
+set -E
+trap 'log "failed at line $LINENO: $BASH_COMMAND"' ERR
 lock() { exec 9>"$STATE/lock"; flock 9; }
 boot_id() { cat /proc/sys/kernel/random/boot_id; }
+ms() { date +%s%3N; }
+root_pid() { pgrep -xo -u "$KEEP_USER" "$ROOT"; }
 
 tree() { # the pid and all its descendants
   echo "$1"
@@ -31,35 +48,144 @@ tree() { # the pid and all its descendants
   for c in $(cat /proc/"$1"/task/*/children 2>/dev/null); do tree "$c"; done
 }
 
+# Start KEEP_USER's tmux server so that more programs can be checkpointed:
+# - its own IPC namespace: CRIU refuses System V shared memory of the host's namespace, which is
+#   what Postgres uses.
+# - no session bus, system bus, accessibility bus, audio server or dconf: each is a unix socket to
+#   a process outside the tree, which CRIU can't checkpoint. GUI programs open them when they can
+#   (Chrome, Godot, anything GTK).
+# - child subreaper: a helper that detaches from its parent (Chrome's crash handler) is adopted by
+#   the tmux server, so it stays in the kept tree.
+# - exit-empty off: the server outlives its last session, as a service would.
+spawn() {
+  local path=${1:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin} _
+  if root_pid >/dev/null; then return 0; fi
+  unshare --ipc -- runuser -u "$KEEP_USER" -- env -i HOME="$(getent passwd "$KEEP_USER" | cut -d: -f6)" \
+    USER="$KEEP_USER" LOGNAME="$KEEP_USER" SHELL=/bin/bash TERM=xterm-256color LANG=C.UTF-8 PATH="$path" \
+    DBUS_SESSION_BUS_ADDRESS=disabled: DBUS_SYSTEM_BUS_ADDRESS=disabled: NO_AT_BRIDGE=1 \
+    PULSE_SERVER=unix:/nonexistent SDL_AUDIODRIVER=dummy GSETTINGS_BACKEND=memory \
+    sh -c 'cd "$HOME" && exec setsid python3 -c "
+import ctypes, os
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+os.execv(\"/usr/bin/tmux\", [\"tmux\", \"-D\", \"-f\", \"/etc/boat-keep.tmux.conf\"])" </dev/null >/dev/null 2>&1 &'
+  for _ in $(seq 50); do
+    if root_pid >/dev/null; then break; fi
+    sleep 0.1
+  done
+  raise_pid_counter
+  if ! root_pid >/dev/null; then
+    log "couldn't start the tmux server for $KEEP_USER"
+    return 1
+  fi
+}
+
 # CRIU can't checkpoint the tmux server while a client outside it is connected. Each attached
 # client detaches and re-attaches itself 2 s later; the checkpoint fits in between.
 release_tmux_clients() {
   [ "$ROOT" = 'tmux: server' ] || return 0
-  local t=(runuser -u "$KEEP_USER" -- tmux) c s _
+  local t=(runuser -u "$KEEP_USER" -- /usr/bin/tmux) c s _
   "${t[@]}" list-clients -F '#{client_name} #{session_name}' 2>/dev/null | while read -r c s; do
-    "${t[@]}" detach-client -t "$c" -E "sleep 2; exec tmux attach -t '$s'" 2>/dev/null || true
-  done
+    "${t[@]}" detach-client -t "$c" -E "sleep 2; exec /usr/bin/tmux attach -t '$s'" 2>/dev/null || true
+  done || true
   for _ in $(seq 20); do
     [ -z "$("${t[@]}" list-clients 2>/dev/null)" ] && return 0
     sleep 0.05
   done
 }
 
+# The regular files these pids have open or mapped under /tmp, /run and /dev/shm. Those folders
+# are empty on the next boot, and the JVM (/tmp/hsperfdata_*), Chrome (/dev/shm) and others can't
+# be restored without their files.
+ephemeral_files() {
+  local p f
+  for p in "$@"; do
+    { find /proc/"$p"/fd -maxdepth 1 -type l -printf '%l\n'; awk '$6 ~ /^\// {print $6}' /proc/"$p"/maps
+      readlink /proc/"$p"/cwd; } 2>/dev/null || true
+  done | sed 's/ (deleted)$//' | { grep -E '^/(tmp|run|dev/shm)/' || true; } | sort -u | while read -r f; do
+    # A folder too (a working directory in /tmp): tar stores it alone, see --no-recursion.
+    if [ -f "$f" ] || [ -d "$f" ]; then echo "$f"; fi
+  done
+}
+
+# A fork, `boat new --from` or resume on a new machine boots with /home/user, /usr, /etc, ...
+# served lazily over FUSE while boat copies them in, then swaps in the real disk and moves the
+# FUSE view aside (/var/lib/ascii-lazy/retired/<name>). A tree restored before the swap keeps its
+# files open through that view, so its next checkpoint records paths no later machine has, and
+# the restore after that one fails. The files are the same ones as on the real disk: record them
+# under their real paths.
+LAZY=var/lib/ascii-lazy
+uses_lazy_view() {
+  local p
+  for p in "$@"; do
+    # Not grep -q, here and below: it stops reading at the first match, the writer gets SIGPIPE,
+    # and with pipefail the match counts as a failure for any process with enough open files.
+    if { ls -l /proc/"$p"/fd /proc/"$p"/cwd; cat /proc/"$p"/maps; } 2>/dev/null | grep "/$LAZY/" >/dev/null; then return 0; fi
+  done
+  return 1
+}
+record_real_paths() {
+  local dir=$1 home
+  grep -aq "$LAZY/retired/" "$dir/files.img" 2>/dev/null || return 0
+  home=$(getent passwd "$KEEP_USER" | cut -d: -f6)
+  # retired/home is the view of the home folder itself (retired/home/x is ~/x); the other views
+  # carry their path from / (retired/usr/bin/x is /usr/bin/x). CRIU 4 keeps every path in files.img.
+  if crit decode -i "$dir/files.img" -o "$dir/files.json" 2>/dev/null &&
+     sed -i "s#$LAZY/retired/home\([/\"]\)#${home#/}\1#g; s#$LAZY/retired/##g" "$dir/files.json" &&
+     crit encode -i "$dir/files.json" -o "$dir/files.img.new" 2>/dev/null; then
+    mv "$dir/files.img.new" "$dir/files.img"
+  else
+    log "couldn't record the real paths of files opened while boat was moving the disk in; the next restore may fail"
+  fi
+  rm -f "$dir/files.json" "$dir/files.img.new"
+}
+
+# A tree restored through that view keeps its programs and libraries mapped from it for as long as
+# it lives, so it dies with the FUSE server. At a reboot systemd stops that server and this
+# service at the same time, and the shutdown checkpoint found the tree already dead. Order this
+# service after every service that serves a FUSE mount: systemd stops units in reverse order, so
+# the checkpoint then runs first. The drop-in is in /run: it's for this boot only.
+stop_before_fuse_servers() {
+  local p u units="" conf=/run/systemd/system/boat-keep.service.d/fuse.conf new
+  for p in /proc/[0-9]*; do
+    # shellcheck disable=SC2010
+    if ls -l "$p/fd" 2>/dev/null | grep ' /dev/fuse$' >/dev/null; then
+      u=$(sed -n 's|^0::/system\.slice/\([^/]*\.service\)$|\1|p' "$p/cgroup" 2>/dev/null || true)
+      if [ -n "$u" ] && [ "$u" != boat-keep.service ]; then units="$units $u"; fi
+    fi
+  done
+  [ -n "$units" ] || return 0
+  # shellcheck disable=SC2086
+  new=$(printf '[Unit]\nAfter=%s\n' "$(printf '%s\n' $units | sort -u | tr '\n' ' ')")
+  if [ "$new" = "$(cat "$conf" 2>/dev/null || true)" ]; then return 0; fi
+  mkdir -p "${conf%/*}"
+  echo "$new" > "$conf"
+  systemctl daemon-reload
+}
+
+# checkpoint [run|stop|hold]
 checkpoint() {
+  local mode=${1:-run} hold=0
+  if [ "$mode" = hold ]; then hold=1; mode=stop; fi
   lock
   local root
-  if ! root=$(pgrep -xo -u "$KEEP_USER" "$ROOT"); then
+  if ! root=$(root_pid); then
     # Nothing to keep now, so a reboot or fork shouldn't bring back an old one either.
-    rm -f "$STATE/current"
+    rm -f "$STATE/current" "$STATE/paused" "$STATE/hold" "$STATE/gen"
     log "no '$ROOT' running for $KEEP_USER: nothing to keep"
     return 0
   fi
-  local pids bad="" p
+  if [ -e "$STATE/paused" ]; then
+    if [ "$hold" = 1 ]; then touch "$STATE/hold"; fi
+    log "the tree is paused since the last checkpoint: nothing new to save"
+    return 0
+  fi
+  local pids bad="" p t0
+  t0=$(ms)
   pids=$(tree "$root")
   for p in $pids; do
     # fd names are numbers; ls -l shows where each points, such as anon_inode:[io_uring].
     # shellcheck disable=SC2010
-    if ls -l /proc/"$p"/fd 2>/dev/null | grep -q io_uring; then
+    if ls -l /proc/"$p"/fd 2>/dev/null | grep io_uring >/dev/null; then
       bad="$bad $p($(tr '\0' ' ' < /proc/"$p"/cmdline | cut -c1-40 | sed 's/ $//'))"
     fi
   done
@@ -68,15 +194,9 @@ checkpoint() {
     log "they started before boat-keep setup turned io_uring off: restart them"
     return 3
   fi
-  # Files open in the retired lazy-disk view (see wait_for_lazy_disk) don't exist on any later boot.
-  for p in $pids; do
-    if { ls -l /proc/"$p"/fd /proc/"$p"/cwd; cat /proc/"$p"/maps; } 2>/dev/null | grep -q /var/lib/ascii-lazy/; then
-      bad="$bad $p($(tr '\0' ' ' < /proc/"$p"/cmdline | cut -c1-40 | sed 's/ $//'))"
-    fi
-  done
-  if [ -n "$bad" ]; then
-    log "these processes started while boat was still moving the disk in, and use files no later boot has:$bad"
-    log "restart them"
+  # shellcheck disable=SC2086
+  if uses_lazy_view $pids && ! command -v crit >/dev/null; then
+    log "some processes hold files opened while boat was still moving the disk in, and crit (part of CRIU) isn't installed to record their real paths: install it, or restart them"
     return 3
   fi
   # Move the tree into this service, so at shutdown systemd checkpoints it before killing it.
@@ -110,15 +230,21 @@ checkpoint() {
   mkdir "$dir"
   # Folders holding the tree's unix sockets (/tmp/tmux-1000) are gone after a boot.
   local inodes ino
-  inodes=$(for p in $pids; do ls -l /proc/"$p"/fd 2>/dev/null; done | sed -n 's/.*socket:\[\([0-9]*\)\]/\1/p' | sort -u)
+  inodes=$(for p in $pids; do ls -l /proc/"$p"/fd 2>/dev/null || true; done | sed -n 's/.*socket:\[\([0-9]*\)\]/\1/p' | sort -u)
   for ino in $inodes; do
     awk -v i="$ino" '$7 == i && $8 ~ /^\// {print $8}' /proc/net/unix
   done | xargs -r -n1 dirname | sort -u | while read -r d; do
     stat -c '%a %u %g %n' "$d"
   done > "$dir/dirs"
   echo "$name" > "$STATE/tracking"
-  local dump=(criu dump -t "$root" -D "$dir" -o dump.log --leave-running --track-mem
-    --tcp-established --ext-unix-sk --file-locks)
+  # Before a stop the tree is left paused (SIGSTOP), so it can't change the disk after its memory
+  # was saved: boat snapshots the disk after this, and a program that trusts both (a database, a
+  # ledger with a counter in memory) must find them from the same moment. --ghost-limit: an open
+  # file that was deleted goes into the checkpoint; CRIU's 1 MB default is too small for browsers.
+  local after=--leave-running
+  if [ "$mode" = stop ]; then after=--leave-stopped; fi
+  local dump=(criu dump -t "$root" -D "$dir" -o dump.log "$after" --track-mem
+    --tcp-established --ext-unix-sk --file-locks --ghost-limit 1G)
   if [ -n "$prev" ] && ! "${dump[@]}" --prev-images-dir "../$prev"; then
     log "incremental checkpoint failed ($(grep -m1 Error "$dir/dump.log")), taking a full one"
     find "$dir" -mindepth 1 ! -name dirs -delete
@@ -126,11 +252,33 @@ checkpoint() {
   fi
   if [ -z "$prev" ] && ! "${dump[@]}"; then
     tail -4 "$dir/dump.log" >&2
+    log "checkpoint failed: $(grep -m1 Error "$dir/dump.log" | cut -c1-200)"
     rm -rf "$dir"
     return 4
   fi
+  if [ "$mode" = stop ]; then
+    # The tree as CRIU left it: a process born since the scan above is in the checkpoint, and paused.
+    pids=$(tree "$root")
+    echo "$pids" > "$STATE/paused"
+    if [ "$hold" = 1 ]; then touch "$STATE/hold"; else rm -f "$STATE/hold"; fi
+  fi
+  # Taken after the dump: before a stop the tree is paused by now, so the files match its memory.
+  # shellcheck disable=SC2086
+  ephemeral_files $pids > "$dir/eph.list"
+  if [ -s "$dir/eph.list" ]; then tar -cpf "$dir/eph.tar" -P --no-recursion -T "$dir/eph.list" 2>/dev/null || true; fi
+  record_real_paths "$dir"
   # A fork copies the checkpoint in before it can restore; process memory compresses ~8x.
   find "$dir" -name 'pages-*.img' -exec zstd -q --rm -1 -T0 {} +
+  # In 32 MB pieces: a restore has to read the whole checkpoint, often while boat is still copying
+  # the disk in. Measured there, many pieces read in parallel (see prefetch) arrive about 3x
+  # faster than one big file.
+  local z
+  for z in "$dir"/pages-*.img.zst; do
+    if [ -e "$z" ] && [ "$(stat -c %s "$z")" -gt 33554432 ]; then
+      split -b 32M -d -a 4 "$z" "$z.part-"
+      rm -f "$z"
+    fi
+  done
   {
     printf 'ROOT_PID=%s\n' "$root"
     printf 'ROOT_COMM=%q\n' "$(cat /proc/"$root"/comm)"
@@ -144,12 +292,16 @@ checkpoint() {
   # Switch with one rename, so a snapshot taken meanwhile holds a whole checkpoint.
   ln -sfn "$name" "$STATE/current.new"
   mv -T "$STATE/current.new" "$STATE/current"
+  # gen: can the tree have changed the disk since this checkpoint? clean = no, it's paused.
+  if [ "$mode" = stop ]; then echo "clean $name" > "$STATE/gen"; else echo "dirty $name" > "$STATE/gen"; fi
+  # STOP_WAIT counts from here, not from the dump: a big checkpoint takes a while to compress.
+  if [ "$mode" = stop ]; then touch "$STATE/paused"; fi
   sync -f "$STATE"
   local keep d
   keep=$(chain "$dir")
   for d in "$STATE"/img-*; do grep -qxF "$d" <<< "$keep" || rm -rf "$d"; done
-  log "checkpointed $(echo "$pids" | wc -l | tr -d ' ') processes under pid $root" \
-    "($(if [ -n "$prev" ]; then echo "changes: $(du -sh "$dir" | cut -f1)"; else echo "$(du -sh "$dir" | cut -f1) compressed"; fi))"
+  log "checkpointed $(echo "$pids" | wc -l | tr -d ' ') processes under pid $root in $(( $(ms) - t0 )) ms" \
+    "($(if [ -n "$prev" ]; then echo "changes: $(du -sh "$dir" | cut -f1)"; else echo "$(du -sh "$dir" | cut -f1) compressed"; fi)$(if [ "$mode" = stop ]; then echo ", tree paused"; fi))"
 }
 
 # A checkpoint's folder and the earlier ones its pages point to.
@@ -162,25 +314,15 @@ chain() {
   done
 }
 
-# A fork or `boat new --from` boots with /home/user, /usr, /etc, ... served lazily over FUSE while
-# boat copies them in, then swaps in the real disk and moves the FUSE view aside
-# (/var/lib/ascii-lazy/retired). A process restored before the swap keeps its files open in the
-# retired view: its writes are lost and the next checkpoint records paths no later fork has.
-# So on such a boot, wait until every lazily served path is on the real disk.
-wait_for_lazy_disk() {
-  local roots=/var/lib/ascii-lazy/fuse-roots btime _ p lazy
-  [ -f "$roots" ] || return 0
-  btime=$(awk '/^btime/ {print $2}' /proc/stat)
-  [ "$(stat -c %Y "$roots")" -ge "$btime" ] || return 0
-  for _ in $(seq 240); do
-    lazy=""
-    for p in $(cut -f2 "$roots"); do
-      case "$(findmnt -n -o FSTYPE -T "$p" 2>/dev/null)" in fuse*) lazy="$lazy $p" ;; esac
-    done
-    [ -z "$lazy" ] && return 0
-    sleep 0.5
-  done
-  log "still served lazily after 120 s:$lazy; restoring anyway"
+# Let a tree continue that a checkpoint left paused: the stop didn't happen, or it ended on the
+# same machine (a resume within boat's 10 minutes, a fork's source).
+thaw() {
+  [ -e "$STATE/paused" ] || return 0
+  local p
+  for p in $(cat "$STATE/paused"); do kill -CONT "$p" 2>/dev/null || true; done
+  rm -f "$STATE/paused" "$STATE/hold"
+  if [ -e "$STATE/current" ]; then echo "dirty $(readlink "$STATE/current")" > "$STATE/gen"; fi
+  log "the tree continues ($1)"
 }
 
 # CRIU restores processes with their own PIDs, so a kept PID must be free when restore runs.
@@ -193,6 +335,27 @@ raise_pid_counter() {
   [ "$(cat /proc/sys/kernel/ns_last_pid)" -ge "$KEEP_PIDS_FROM" ] || echo "$KEEP_PIDS_FROM" > /proc/sys/kernel/ns_last_pid
 }
 
+# Read every file of the checkpoint with many readers at once, before CRIU reads them one by one.
+prefetch() {
+  local d
+  for d in "$@"; do find "$d" -type f; done | xargs -r -P "$PREFETCH" -n1 sh -c 'cat "$0" > /dev/null' || true
+}
+
+# Each memory file back in one uncompressed piece.
+unpack() {
+  local d z base
+  for d in "$@"; do
+    for z in "$d"/pages-*.img.zst; do
+      if [ -e "$z" ]; then zstd -q -d -T0 -f "$z" -o "${z%.zst}"; fi
+    done
+    for z in "$d"/pages-*.img.zst.part-0000; do
+      [ -e "$z" ] || continue
+      base=${z%.zst.part-0000}
+      cat "$base".zst.part-* | zstd -q -d -T0 -f -o "$base"
+    done
+  done
+}
+
 restore() {
   lock
   local rc=0
@@ -202,41 +365,74 @@ restore() {
 }
 
 restore_tree() {
+  local t0
+  t0=$(ms)
   if [ ! -e "$STATE/current/meta" ]; then
+    rm -f "$STATE/paused" "$STATE/hold"
     echo "nothing to restore" > "$STATE/last-boot"
     log "no checkpoint"
     return 0
   fi
-  local dir ROOT_PID ROOT_COMM TAKEN
+  local dir ROOT_PID ROOT_COMM TAKEN COUNT
   dir=$(readlink -f "$STATE/current")
   # shellcheck disable=SC1091
   . "$dir/meta"
   if [ "$(cat /proc/"$ROOT_PID"/comm 2>/dev/null)" = "$ROOT_COMM" ]; then
     echo "already running (warm), nothing restored" > "$STATE/last-boot"
     log "pid $ROOT_PID ($ROOT_COMM) is running: nothing to restore"
+    thaw "it was paused when the service started"
     return 0
   fi
-  wait_for_lazy_disk
+  rm -f "$STATE/paused" "$STATE/hold"
+  # A checkpoint is clean when the tree was paused from the checkpoint to the snapshot of the disk
+  # (boat stop, auto-stop, boat-keep save). Any other one is older than the disk: the tree kept
+  # running and writing (boat stop --force, a crash, a fork of a running sandbox). Restoring it
+  # puts old memory on a newer disk, which is fine for most programs and wrong for one that
+  # trusts both. STALE=refuse leaves such a checkpoint alone.
+  # A marker written for another checkpoint (a crash between the two writes) says nothing: dirty.
+  # So does a missing one (a checkpoint from an older agent, which never paused the tree).
+  local gen="" genname=""
+  if [ -e "$STATE/gen" ]; then read -r gen genname < "$STATE/gen" || true; fi
+  if [ "${genname:-}" != "$(basename "$dir")" ]; then gen=dirty; fi
+  if [ "$gen" = dirty ] && [ "$STALE" = refuse ]; then
+    echo "not restored: the checkpoint is $(( $(date +%s) - TAKEN ))s old and its processes kept running after it (STALE=refuse)" > "$STATE/last-boot"
+    log "$(cat "$STATE/last-boot")"
+    return 0
+  fi
   sysctl -q -w kernel.io_uring_disabled=2
+  local dirs
+  dirs=$(chain "$dir")
+  # shellcheck disable=SC2086
+  prefetch $dirs
+  local t1
+  t1=$(ms)
   local mode uid gid d
   while read -r mode uid gid d; do
     install -d -m "$mode" -o "$uid" -g "$gid" "$d"
   done < "$dir/dirs"
-  local z ok=1
-  for z in $(chain "$dir" | sed 's|$|/pages-*.img.zst|'); do
-    if [ -e "$z" ]; then zstd -q -d -T0 -f "$z" -o "${z%.zst}"; fi
+  for d in $dirs; do
+    if [ -s "$d/eph.tar" ]; then tar -xpf "$d/eph.tar" -P --skip-old-files 2>/dev/null || true; fi
   done
+  local ok=1
+  # shellcheck disable=SC2086
+  unpack $dirs || ok=0
+  local t2
+  t2=$(ms)
   # Open TCP connections come back closed: their peers or this machine's address may be gone.
-  criu restore -D "$dir" -o restore.log -d --tcp-established --tcp-close \
-    --ext-unix-sk --file-locks --manage-cgroups=ignore || ok=0
-  for z in $(chain "$dir" | sed 's|$|/pages-*.img.zst|'); do rm -f "${z%.zst}"; done
+  if [ "$ok" = 1 ]; then
+    criu restore -D "$dir" -o restore.log -d --tcp-established --tcp-close \
+      --ext-unix-sk --file-locks --manage-cgroups=ignore || ok=0
+  fi
+  for d in $dirs; do rm -f "$d"/pages-*.img; done
   if [ "$ok" = 0 ]; then
-    tail -4 "$dir/restore.log" >&2
-    echo "restore FAILED, see $dir/restore.log" > "$STATE/last-boot"
+    tail -4 "$dir/restore.log" >&2 || true
+    echo "restore FAILED: $(grep -m1 Error "$dir/restore.log" 2>/dev/null | cut -c1-160) (see $dir/restore.log)" > "$STATE/last-boot"
+    log "$(cat "$STATE/last-boot")"
     return 4
   fi
-  echo "restored $COUNT processes from a checkpoint $(( $(date +%s) - TAKEN ))s old" > "$STATE/last-boot"
-  log "restored $COUNT processes under pid $ROOT_PID"
+  echo "dirty $(basename "$dir")" > "$STATE/gen"
+  echo "restored $COUNT processes from a checkpoint $(( $(date +%s) - TAKEN ))s old (read $((t1 - t0)) ms, unpack $((t2 - t1)) ms, restore $(( $(ms) - t2 )) ms)" > "$STATE/last-boot"
+  log "$(cat "$STATE/last-boot")"
 }
 
 status() {
@@ -245,22 +441,82 @@ status() {
     # shellcheck disable=SC1091
     . "$STATE/current/meta"
     local state=stopped
-    [ "$(cat /proc/"$ROOT_PID"/comm 2>/dev/null)" = "$ROOT_COMM" ] && state=running
+    if [ "$(cat /proc/"$ROOT_PID"/comm 2>/dev/null)" = "$ROOT_COMM" ]; then state=running; fi
+    if [ "$state" = running ] && [ -e "$STATE/paused" ]; then state=paused; fi
     echo "kept: $ROOT_COMM pid $ROOT_PID, $COUNT processes, $state; checkpoint $(( $(date +%s) - TAKEN ))s old"
   else
     echo "kept: nothing"
   fi
-  echo "this boot: $(cat "$STATE/last-boot" 2>/dev/null || echo unknown)"
+  if [ -e "$RESTORED" ]; then
+    echo "this boot: $(cat "$STATE/last-boot" 2>/dev/null || echo unknown)"
+  else
+    echo "this boot: restoring"
+  fi
+}
+
+# When the service stops. At a shutdown or reboot the tree is about to be killed: pause it, so the
+# checkpoint is clean. On a restart of the service alone it must keep running.
+shutdown() {
+  if [ "$(systemctl is-system-running 2>/dev/null || true)" = stopping ]; then checkpoint stop; else checkpoint run; fi
 }
 
 loop() {
-  # Subshells: each checkpoint takes and drops the lock, so a shutdown checkpoint never waits on a sleep.
-  while sleep "$INTERVAL"; do (checkpoint) || log "checkpoint failed"; done
+  # The restore runs here and not before the service counts as started, so a big checkpoint has
+  # no start timeout and nothing else at boot waits for it. The tmux wrapper waits for $RESTORED.
+  # Subshells: each takes and drops the lock, so a shutdown checkpoint never waits on a sleep.
+  (restore) || log "restore failed"
+  boot_id > "$RESTORED"
+  # Several times: a FUSE server can show up under its service a moment after this one starts.
+  (for _ in 1 2 3 4 5 6; do
+     stop_before_fuse_servers || log "couldn't order this service after the FUSE servers: a reboot may not be checkpointed"
+     sleep 20
+   done) &
+  # 1 s ticks. Seen on real sandboxes: this loop gets no ticks while a stop completes. A tick that
+  # comes late on the same boot means the sandbox ran on afterwards on this machine (a resume
+  # within 10 minutes, a fork's source): the paused tree continues. So does one whose stop never
+  # came, after STOP_WAIT seconds, or 15 minutes if it's held for a saved snapshot.
+  # The wait counts from the end of the checkpoint (it touches $STATE/paused then), and a
+  # checkpoint still at work holds the lock: no thaw on that tick.
+  local last now since=0 wait paused_at
+  last=$(date +%s)
+  while sleep 1; do
+    now=$(date +%s)
+    if [ -e "$STATE/paused" ]; then
+      wait=$STOP_WAIT
+      if [ -e "$STATE/hold" ]; then wait=900; fi
+      paused_at=$(stat -c %Y "$STATE/paused" 2>/dev/null || echo "$now")
+      if [ $((now - last)) -gt 3 ]; then
+        (thaw_unless_busy "the sandbox ran on after the stop") || true
+      elif [ $((now - paused_at)) -gt "$wait" ]; then
+        (thaw_unless_busy "no stop came in ${wait}s") || true
+      fi
+    else
+      since=$((since + now - last))
+      if [ "$since" -ge "$INTERVAL" ]; then
+        since=0
+        (checkpoint) || log "checkpoint failed"
+        now=$(date +%s)  # its own time isn't a gap
+      fi
+    fi
+    last=$now
+  done
+}
+thaw_unless_busy() {
+  exec 9>"$STATE/lock"
+  flock -n 9 || return 0
+  thaw "$1"
 }
 
 case "${1:-}" in
-  loop|checkpoint|restore|status) "$1" ;;
-  wait-disk) wait_for_lazy_disk ;;
+  loop|restore|status|shutdown) "$1" ;;
+  checkpoint)
+    case "${2:-run}" in
+      run|stop|hold) checkpoint "${2:-run}" ;;
+      *) echo "boat-keep: checkpoint takes stop or hold, not '$2'" >&2; exit 2 ;;
+    esac ;;
+  spawn) spawn "${2:-}" ;;
+  thaw) lock; thaw "asked to" ;;
   raise-pids) raise_pid_counter ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  wait-disk) : ;;  # older installs call it; a restore no longer waits for the disk
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

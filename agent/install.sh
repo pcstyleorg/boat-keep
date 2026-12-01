@@ -13,6 +13,14 @@ echo kernel.io_uring_disabled=2 > /etc/sysctl.d/99-boat-keep.conf
 sysctl -q -w kernel.io_uring_disabled=2
 
 install -m 755 "$d/boat-keep-agent" /usr/local/sbin/boat-keep-agent
+# `tmux` starts its server through the agent (see spawn there). /usr/local/bin is ahead of
+# /usr/bin in PATH; a tmux of your own there is left alone.
+if [ ! -e /usr/local/bin/tmux ] || grep -q boat-keep /usr/local/bin/tmux 2>/dev/null; then
+  install -m 755 "$d/tmux-wrapper" /usr/local/bin/tmux
+else
+  echo "/usr/local/bin/tmux is yours, so it was left alone: programs with shared memory (Postgres) and GUI programs won't checkpoint"
+fi
+printf 'set -g exit-empty off\nif-shell "test -f ~/.tmux.conf" "source-file ~/.tmux.conf"\n' > /etc/boat-keep.tmux.conf
 install -m 644 "$d/boat-keep.service" /etc/systemd/system/boat-keep.service
 systemctl daemon-reload
 systemctl enable -q boat-keep
@@ -27,12 +35,13 @@ hook=/home/user/.boat/pre-stop
 if [ -e "$hook" ] && ! grep -q boat-keep "$hook"; then
   # shellcheck disable=SC2088 # a literal ~ for the reader
   echo "~/.boat/pre-stop is yours, so it was left alone. Add this line to it:"
-  echo "  sudo -n /usr/local/sbin/boat-keep-agent checkpoint"
+  echo "  sudo -n /usr/local/sbin/boat-keep-agent checkpoint stop"
 else
   install -d -o user -g user /home/user/.boat
   install -m 755 -o user -g user "$d/pre-stop" "$hook"
 fi
 
-# On a new sandbox, processes started before boat has moved the disk in can't be kept.
-/usr/local/sbin/boat-keep-agent wait-disk
+if pgrep -xo -u user 'tmux: server' >/dev/null && [ "$(readlink /proc/"$(pgrep -xo -u user 'tmux: server')"/ns/ipc)" = "$(readlink /proc/1/ns/ipc)" ]; then
+  echo "a tmux server is already running: it's kept as before. Programs with shared memory (Postgres) and GUI programs checkpoint only in a server started after setup (tmux kill-server, then tmux)"
+fi
 echo "criu $(criu --version | awk '/Version/ {print $2}'), service $(systemctl is-active boat-keep)"

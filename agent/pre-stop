@@ -1,3 +1,4 @@
 #!/bin/bash
-# boat-keep: boat runs this on boat stop and auto-stop, before the last snapshot.
-sudo -n /usr/local/sbin/boat-keep-agent checkpoint
+# boat-keep: boat runs this on boat stop and auto-stop, before the last snapshot. The kept
+# processes stay paused after the checkpoint, so that snapshot's disk matches their memory.
+sudo -n /usr/local/sbin/boat-keep-agent checkpoint stop

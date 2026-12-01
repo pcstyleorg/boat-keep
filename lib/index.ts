@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { BoatApi, Configuration, execCommand, writeText, type CommandResponse, type ForkRequest, type ResumeRequestTypeEnum } from "@boatdev/sdk";
 
 const AGENT = "/usr/local/sbin/boat-keep-agent";
-const AGENT_FILES = ["boat-keep-agent", "boat-keep.service", "install.sh", "pre-stop"];
+const AGENT_FILES = ["boat-keep-agent", "boat-keep.service", "install.sh", "pre-stop", "tmux-wrapper"];
 const AGENT_DIR = new URL("../agent/", import.meta.url);
 
 export type BoatKeepOptions = {
@@ -55,18 +55,22 @@ export function createBoatKeep(options: BoatKeepOptions = {}) {
     return fail(what);
   }
   // The stop snapshots the disk first; the fork needs that snapshot, so wait for the operation itself.
+  // A stop uploads the checkpoint with the disk, so a multi-GB one takes minutes.
   const waitStopped = (id: string, stopId?: string) =>
-    waitFor(`${id} didn't stop`, 90, 2000, async () => {
+    waitFor(`${id} didn't stop`, 300, 2000, async () => {
       const { sandbox } = await api.get({ sandboxId: id });
       if (sandbox?.stop?.status === "failing") log(`${id}: stop is retrying: ${sandbox.stop.error ?? ""}`);
       const done = stopId ? sandbox?.stop?.id === stopId && sandbox.stop.status === "completed" : sandbox?.state === "archived";
       return done ? true : undefined;
     });
-  // Until the service has finished its boot restore (is-active fails while it runs), then its status.
+  // Until the service has finished its boot restore (it writes this file then), then its status.
+  // The stop's checkpoint left the processes paused; back on the same machine, they continue here.
   const waitKept = (id: string) =>
-    waitFor(`boat-keep didn't start on ${id}: check journalctl -u boat-keep there`, 60, 2000, async () => {
-      const r = (await execCommand(api, id, "systemctl is-active -q boat-keep", undefined, 30)) as CommandResponse;
-      return r.exitCode === 0 ? agent(id, "status") : undefined;
+    waitFor(`boat-keep didn't finish its restore on ${id}: check journalctl -u boat-keep there`, 450, 2000, async () => {
+      const r = (await execCommand(api, id, "test -e /run/boat-keep.restored && systemctl is-active -q boat-keep", undefined, 30)) as CommandResponse;
+      if (r.exitCode !== 0) return undefined;
+      await agent(id, "thaw");
+      return agent(id, "status");
     });
   async function stopAndWait(id: string) {
     const res = await api.stop({ sandboxId: id });
@@ -117,6 +121,8 @@ export function createBoatKeep(options: BoatKeepOptions = {}) {
         await api.resume({ sandboxId: id }).catch((e) => log(`couldn't resume ${id}: ${e}`));
       }
       if (!forkId) fail("boat fork returned no sandbox id");
+      // The stop's own checkpoint left the source's processes paused, so the fork's disk matches
+      // their memory; waitKept lets them continue.
       const [fork, source] = await Promise.all([waitKept(forkId), waitKept(id)]);
       return { id: forkId, seconds: Math.round((Date.now() - t0) / 1000), status: { fork, source } };
     },
@@ -143,13 +149,27 @@ export function createBoatKeep(options: BoatKeepOptions = {}) {
 
     /** Checkpoint, then save a snapshot `boat new --from <name>` starts from with these processes. */
     async save(id: string, name: string) {
-      await agent(id, "checkpoint");
-      await api.saveSavedSnapshot({ savedSnapshotSaveRequest: { sandboxId: id, name } });
-      const snap = await waitFor(`snapshot ${name} didn't finish saving`, 120, 5000, async () => {
-        const s = (await api.getSavedSnapshot({ name })).snapshot;
-        return s?.status === "ready" || s?.status === "failed" ? s : undefined;
-      });
-      if (snap.status === "failed") fail(`snapshot ${name} failed: ${snap.error ?? "unknown error"}`);
+      // The processes stay paused until the snapshot is taken, so its disk matches their memory.
+      let failed = false;
+      try {
+        await agent(id, "checkpoint hold");
+        await api.saveSavedSnapshot({ savedSnapshotSaveRequest: { sandboxId: id, name } });
+        const snap = await waitFor(`snapshot ${name} didn't finish saving`, 120, 5000, async () => {
+          const s = (await api.getSavedSnapshot({ name })).snapshot;
+          return s?.status === "ready" || s?.status === "failed" ? s : undefined;
+        });
+        if (snap.status === "failed") fail(`snapshot ${name} failed: ${snap.error ?? "unknown error"}`);
+      } catch (e) {
+        failed = true;
+        throw e;
+      } finally {
+        // thaw does nothing when nothing is paused. Its own failure is the error, unless the save already failed.
+        await agent(id, "thaw").catch((e) => {
+          const message = `${id}: its processes are still paused, run \`sudo ${AGENT} thaw\` there: ${e}`;
+          if (failed) log(message);
+          else fail(message);
+        });
+      }
     },
   };
 }
